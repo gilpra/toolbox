@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 TARGET=/mnt
 VMD_PRESENT=0
+VERIFY_FAILED=0
 
 # Helpers
 die() {
@@ -28,27 +29,97 @@ cleanup_secrets() {
 
 trap cleanup_secrets EXIT
 
+read_line() {
+    local prompt="$1"
+    local variable="$2"
+    local value
+
+    IFS= read -e -r -p "$prompt" value || die 'Input was interrupted.'
+    printf -v "$variable" '%s' "$value"
+}
+
+read_secret() {
+    local prompt="$1"
+    local variable="$2"
+    local value
+
+    IFS= read -r -s -p "$prompt" value || die 'Password input was interrupted.'
+    printf '\n'
+    printf -v "$variable" '%s' "$value"
+}
+
+canonical_block_device() {
+    local device="$1"
+    [[ -b "$device" ]] || return 1
+    readlink -f -- "$device"
+}
+
+has_mounts() {
+    lsblk -nrpo MOUNTPOINTS "$1" |
+        awk 'NF { found = 1 } END { exit(found ? 0 : 1) }'
+}
+
+has_holders() {
+    local device="$1"
+    local name
+    name="$(basename "$device")"
+
+    [[ -d "/sys/class/block/$name/holders" ]] || return 1
+    [[ -n "$(find "/sys/class/block/$name/holders" -mindepth 1 -maxdepth 1 -print -quit)" ]]
+}
+
+assert_disk_unused() {
+    local disk="$1"
+    local node
+    local swap
+    local swap_real
+    local -a disk_nodes=()
+
+    if has_mounts "$disk"; then
+        die "One or more filesystems on '$disk' are mounted. Unmount them before continuing."
+    fi
+
+    mapfile -t disk_nodes < <(lsblk -nrpo NAME "$disk")
+
+    while IFS= read -r swap; do
+        [[ -n "$swap" && -b "$swap" ]] || continue
+        swap_real="$(readlink -f -- "$swap")"
+
+        for node in "${disk_nodes[@]}"; do
+            if [[ "$(readlink -f -- "$node")" == "$swap_real" ]]; then
+                die "'$swap' is active swap on the selected disk. Disable it before continuing."
+            fi
+        done
+    done < <(swapon --noheadings --show=NAME)
+
+    for node in "${disk_nodes[@]}"; do
+        if has_holders "$node"; then
+            die "'$node' is currently used by another block device (holder detected). Stop the dependent device before continuing."
+        fi
+    done
+}
+
 confirm_destructive() {
     local answer
 
     echo
     echo '================================'
-    echo '!!! DESTRUCTIVE INSTALLATION !!!'
+    echo '    DESTRUCTIVE INSTALLATION    '
     echo '================================'
     echo
     echo 'The following partitions WILL be erased:'
     echo "  EFI  : $EFI_PART"
     echo "  ROOT : $ROOT_PART"
     echo
-    echo 'This installer assumes the selected EFI partition belongs'
-    echo 'to this Arch installation. Do NOT select a shared Windows'
-    echo 'ESP if you need to preserve its files.'
+    echo 'The EFI partition must be dedicated to this Arch installation.'
+    echo 'Do NOT select a shared Windows ESP if you need to preserve its files.'
     echo
     lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS "$DISK"
     echo
-    read -r -p 'Continue with formatting? [y/N]: ' answer
+    printf 'Type ERASE to format these two partitions: '
+    IFS= read -r answer || die 'Confirmation was interrupted.'
 
-    [[ "$answer" =~ ^[Yy]$ ]] ||
+    [[ "$answer" == 'ERASE' ]] ||
         die 'Aborted. No filesystem was erased.'
 }
 
@@ -56,17 +127,37 @@ confirm_destructive() {
 [[ $EUID -eq 0 ]] ||
     die 'Run this installer as root from the Arch ISO.'
 
+[[ -t 0 && -t 1 ]] ||
+    die 'Run this installer in an interactive terminal so device selection and confirmation work safely.'
+
 [[ -d /sys/firmware/efi/efivars ]] ||
     die 'The Arch ISO was not booted in UEFI mode.'
 
 mountpoint -q /sys/firmware/efi/efivars ||
     die 'EFI variables are not mounted. Boot the ISO in UEFI mode.'
 
+for command in \
+    arch-chroot awk basename blockdev btrfs cfdisk chpasswd curl find findmnt \
+    genfstab grep ln lsblk lsmod mkdir mount mountpoint mkfs.btrfs mkfs.fat \
+    pacstrap partprobe readlink sed swapon timedatectl tr udevadm umount wipefs; do
+    command -v "$command" >/dev/null 2>&1 || die "Required command '$command' is missing from the Arch ISO."
+done
+
+[[ -d "$TARGET" ]] || die "Target directory '$TARGET' does not exist."
+
+if findmnt -rn -o TARGET | awk -v target="$TARGET" '$0 == target || index($0, target "/") == 1 { found = 1 } END { exit(found ? 0 : 1) }'; then
+    die "'$TARGET' already contains mounted filesystems. Unmount them before starting."
+fi
+
+if [[ -n "$(find "$TARGET" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+    die "'$TARGET' is not empty. Clear it before starting the installation."
+fi
+
 # Time and network
 info 'Synchronizing system clock'
 timedatectl set-ntp true
 
-if timedatectl show -p NTPSynchronized --value | grep -q '^yes$'; then
+if [[ "$(timedatectl show -p NTPSynchronized --value)" == 'yes' ]]; then
     ok 'Clock synchronized'
 else
     warn 'NTP synchronization was not confirmed; continuing.'
@@ -79,79 +170,105 @@ ok 'Internet connection works'
 
 # Input system configuration
 info 'System configuration'
-
-read -r -p '  Hostname: ' SYS_HOSTNAME
+read_line '  Hostname: ' SYS_HOSTNAME
 [[ "$SYS_HOSTNAME" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] ||
     die "Invalid hostname '$SYS_HOSTNAME'."
 
-read -r -p '  Timezone (example: Asia/Jakarta): ' TIMEZONE
-[[ -f "/usr/share/zoneinfo/$TIMEZONE" ]] ||
+read_line '  Timezone (example: Asia/Jakarta): ' TIMEZONE
+[[ "$TIMEZONE" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ && -f "/usr/share/zoneinfo/$TIMEZONE" ]] ||
     die "Invalid timezone '$TIMEZONE'."
 
-read -r -p '  Username: ' USERNAME
+read_line '  Username: ' USERNAME
 [[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ||
     die "Invalid username '$USERNAME'."
+[[ "$USERNAME" != 'root' ]] ||
+    die "Username 'root' is reserved. Choose a normal user account name."
 
 # Partition setup
 info 'Partition setup'
+echo 'Available disks:'
+lsblk -d -o PATH,SIZE,MODEL
+echo
+echo 'Path completion is available: type /dev/nvme and press Tab; press Tab twice to list ambiguous matches.'
+read_line '  Target disk (example: /dev/nvme0n1): ' DISK
+DISK="$(canonical_block_device "$DISK")" ||
+    die 'The selected disk does not exist or is not a block device.'
 
-read -r -p '  Target disk (example: /dev/nvme0n1): ' DISK
-[[ -b "$DISK" ]] ||
-    die "Disk '$DISK' does not exist."
-
-[[ "$(lsblk -dn -o TYPE "$DISK" | tr -d '[:space:]')" == 'disk' ]] ||
+[[ "$(lsblk -dnro TYPE "$DISK" | tr -d '[:space:]')" == 'disk' ]] ||
     die "'$DISK' is not a whole disk."
 
-if lsblk -nrpo MOUNTPOINTS "$DISK" | grep -q '[^[:space:]]'; then
-    die "One or more partitions on '$DISK' are still mounted."
-fi
+assert_disk_unused "$DISK"
 
-echo
+printf '\n'
 lsblk -o NAME,SIZE,TYPE,FSTYPE,FSAVAIL,FSUSE%,MOUNTPOINTS "$DISK"
-echo
+printf '\n'
 
 cfdisk "$DISK"
 partprobe "$DISK"
+udevadm settle
 
-[[ "$(lsblk -dn -o PTTYPE "$DISK")" == "gpt" ]] ||
-    die "'$DISK' is not GPT."
+[[ "$(lsblk -dnro PTTYPE "$DISK" | tr -d '[:space:]')" == 'gpt' ]] ||
+    die "'$DISK' is not using a GPT partition table."
 
-read -r -p '  EFI System Partition: ' EFI_PART
-read -r -p '  Linux root partition: ' ROOT_PART
+printf '\n'
+lsblk -o PATH,SIZE,TYPE,PARTTYPE,FSTYPE "$DISK"
+printf '\n'
 
-[[ -b "$EFI_PART" ]] ||
-    die "EFI partition '$EFI_PART' does not exist."
+read_line '  EFI System Partition: ' EFI_PART
+EFI_PART="$(canonical_block_device "$EFI_PART")" ||
+    die 'The selected EFI partition does not exist or is not a block device.'
 
-[[ -b "$ROOT_PART" ]] ||
-    die "Root partition '$ROOT_PART' does not exist."
+read_line '  Linux root partition: ' ROOT_PART
+ROOT_PART="$(canonical_block_device "$ROOT_PART")" ||
+    die 'The selected root partition does not exist or is not a block device.'
 
 [[ "$EFI_PART" != "$ROOT_PART" ]] ||
     die 'EFI and root partitions must be different.'
 
-DISK_NAME="$(basename "$DISK")"
-
 for part in "$EFI_PART" "$ROOT_PART"; do
-    [[ "$(lsblk -no PKNAME "$part")" == "$DISK_NAME" ]] ||
-        die "'$part' is not a partition of '$DISK'."
+    [[ "$(lsblk -dnro TYPE "$part" | tr -d '[:space:]')" == 'part' ]] ||
+        die "'$part' is not a partition. Select a partition, not a whole disk or mapped volume."
+
+    parent_name="$(lsblk -dnro PKNAME "$part" | tr -d '[:space:]')"
+    [[ "$parent_name" == "$(basename "$DISK")" ]] ||
+        die "'$part' is not a direct partition of '$DISK'."
+
 done
 
-EFI_TYPE="$(lsblk -no PARTTYPE "$EFI_PART")"
+EFI_TYPE="$(lsblk -dnro PARTTYPE "$EFI_PART" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')"
+[[ "$EFI_TYPE" == 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' ]] ||
+    die "'$EFI_PART' is not marked as an EFI System Partition in GPT."
 
-[[ "${EFI_TYPE^^}" == "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" ]] ||
-    die "'$EFI_PART' is not an EFI System Partition."
+ROOT_TYPE="$(lsblk -dnro PARTTYPE "$ROOT_PART" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+[[ "$ROOT_TYPE" == '0fc63daf-8483-4772-8e79-3d69d8477de4' ]] ||
+    die "'$ROOT_PART' is not marked as a Linux filesystem partition in GPT."
+
+EFI_SIZE="$(blockdev --getsize64 "$EFI_PART")"
+ROOT_SIZE="$(blockdev --getsize64 "$ROOT_PART")"
+
+if ((EFI_SIZE < 512 * 1024 * 1024)); then
+    warn 'The EFI partition is smaller than 512 MiB. This may limit future boot files or kernel images.'
+fi
+
+if ((ROOT_SIZE < 30 * 1024 * 1024 * 1024)); then
+    warn 'The root partition is smaller than 30 GiB. Ensure it is large enough for the base system and your separate workstation setup.'
+fi
+
+# Recheck after partition editing and before any destructive command.
+assert_disk_unused "$DISK"
 
 # VMD detection
-if lsmod | grep '^vmd\b' >/dev/null; then
+if lsmod | awk '$1 == "vmd" { found = 1 } END { exit(found ? 0 : 1) }'; then
     VMD_PRESENT=1
     echo
-    echo 'Intel VMD detected.'
+    ok 'Intel VMD kernel module detected; it will be included in initramfs.'
 fi
 
 confirm_destructive
+assert_disk_unused "$DISK"
 
 # Filesystems
 info 'Formatting filesystems'
-
 wipefs -af "$EFI_PART"
 wipefs -af "$ROOT_PART"
 
@@ -160,18 +277,16 @@ mkfs.btrfs -f -L ArchRoot "$ROOT_PART"
 
 # Btrfs subvolumes
 info 'Creating Btrfs subvolumes'
-
 mount "$ROOT_PART" "$TARGET"
 
-for sv in @ @home @cache @log; do
-    btrfs subvolume create "$TARGET/$sv"
+for subvolume in @ @home @cache @log; do
+    btrfs subvolume create "$TARGET/$subvolume"
 done
 
 umount "$TARGET"
 
 # Btrfs mounts
 info 'Mounting Btrfs subvolumes'
-
 BTRFS_OPTS='noatime,compress=zstd:1,discard=async'
 
 mount -o "$BTRFS_OPTS,subvol=@" "$ROOT_PART" "$TARGET"
@@ -189,11 +304,11 @@ mount "$EFI_PART" "$TARGET/boot/efi"
 
 # Base installation
 info 'Installing base system'
-
 pacstrap -K "$TARGET" \
     base \
     base-devel \
     linux-zen \
+    linux-zen-headers \
     linux-firmware \
     intel-ucode \
     btrfs-progs \
@@ -214,12 +329,10 @@ pacstrap -K "$TARGET" \
 
 # fstab
 info 'Generating fstab'
-
-genfstab -U "$TARGET" > "$TARGET/etc/fstab"
+genfstab -U "$TARGET" >"$TARGET/etc/fstab"
 
 # Chroot configuration
 info 'Configuring installed system'
-
 arch-chroot "$TARGET" /bin/bash -s -- \
     "$TIMEZONE" \
     "$SYS_HOSTNAME" \
@@ -232,6 +345,35 @@ SYS_HOSTNAME="$2"
 USERNAME="$3"
 VMD_PRESENT="$4"
 
+append_grub_kernel_parameter() {
+    local key="$1"
+    local parameter="$2"
+    local line
+    local current
+    local updated
+
+    line="$(grep -m1 "^${key}=" /etc/default/grub || true)"
+
+    if [[ -z "$line" ]]; then
+        printf '%s="%s"\n' "$key" "$parameter" >> /etc/default/grub
+        return
+    fi
+
+    current="${line#*=}"
+    if [[ "${current:0:1}" != '"' || "${current: -1}" != '"' ]]; then
+        echo "ERROR: Cannot safely parse $key in /etc/default/grub: $line" >&2
+        exit 1
+    fi
+    current="${current:1:${#current}-2}"
+
+    case " $current " in
+        *" $parameter "*) return ;;
+    esac
+
+    updated="${current:+$current }$parameter"
+    sed -i "s|^${key}=.*|${key}=\"${updated}\"|" /etc/default/grub
+}
+
 # Timezone
 ln -sf "/usr/share/zoneinfo/${TIMEZONE}" /etc/localtime
 hwclock --systohc
@@ -239,7 +381,7 @@ hwclock --systohc
 # Locale
 sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
 locale-gen
-echo 'LANG=en_US.UTF-8' > /etc/locale.conf
+printf '%s\n' 'LANG=en_US.UTF-8' > /etc/locale.conf
 
 # Hostname
 printf '%s\n' "$SYS_HOSTNAME" > /etc/hostname
@@ -254,24 +396,33 @@ HOSTS
 echo 'KEYMAP=us' > /etc/vconsole.conf
 
 # User
-if ! id "$USERNAME" >/dev/null 2>&1; then
-    useradd -m -G wheel -s /bin/bash "$USERNAME"
+if getent passwd "$USERNAME" >/dev/null 2>&1; then
+    echo "ERROR: User '$USERNAME' already exists in the target system." >&2
+    exit 1
 fi
+
+useradd --create-home --user-group --groups wheel --shell /bin/bash "$USERNAME"
 
 # sudo
 echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/99-wheel
 chmod 440 /etc/sudoers.d/99-wheel
 visudo -cf /etc/sudoers.d/99-wheel
 
-# NetworkManager: use iwd as the Wi-Fi backend
+# NetworkManager: use iwd as the Wi-Fi backend and systemd-resolved for DNS.
 mkdir -p /etc/NetworkManager/conf.d
 cat > /etc/NetworkManager/conf.d/wifi_backend.conf <<'IWD'
 [device]
 wifi.backend=iwd
 IWD
 
+cat > /etc/NetworkManager/conf.d/dns.conf <<'DNS'
+[main]
+dns=systemd-resolved
+DNS
+
 # Services
 systemctl enable NetworkManager.service
+systemctl enable systemd-resolved.service
 systemctl enable systemd-timesyncd.service
 
 # zram
@@ -294,14 +445,13 @@ else
     printf '%s\n' 'GRUB_DISABLE_BOOTNEXT=true' >> /etc/default/grub
 fi
 
-# Disable zswap so zram is the swap-compression layer.
-if grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=' /etc/default/grub; then
-    sed -i \
-        's/^GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"$/GRUB_CMDLINE_LINUX_DEFAULT="\1 zswap.enabled=0"/' \
-        /etc/default/grub
-else
-    printf '%s\n' 'GRUB_CMDLINE_LINUX_DEFAULT="zswap.enabled=0"' >> /etc/default/grub
-fi
+# The root filesystem is the Btrfs @ subvolume, not the top-level volume.
+# Pass the subvolume explicitly to the initramfs so the installed system boots
+# from the same subvolume that genfstab records for /.
+append_grub_kernel_parameter GRUB_CMDLINE_LINUX 'rootflags=subvol=@'
+
+# Disable zswap so zram remains the only compressed swap layer.
+append_grub_kernel_parameter GRUB_CMDLINE_LINUX_DEFAULT 'zswap.enabled=0'
 
 mkdir -p /etc/sysctl.d
 cat > /etc/sysctl.d/99-zram-swappiness.conf <<'SYSCTL'
@@ -311,13 +461,12 @@ SYSCTL
 # VMD
 if [[ "$VMD_PRESENT" -eq 1 ]]; then
     mkdir -p /etc/mkinitcpio.conf.d
-
     cat > /etc/mkinitcpio.conf.d/10-vmd.conf <<'VMD'
 MODULES+=(vmd)
 VMD
 fi
 
-# Initramfs
+# Initramfs for linux-zen
 mkinitcpio -P
 
 # GRUB
@@ -329,40 +478,35 @@ grub-install \
 grub-mkconfig -o /boot/grub/grub.cfg
 CHROOT
 
+# systemd-resolved's stub resolver symlink must be created outside arch-chroot.
+ln -sfn ../run/systemd/resolve/stub-resolv.conf "$TARGET/etc/resolv.conf"
+
 # Passwords
 info 'Setting account passwords'
 
 while true; do
-    read -r -s -p '  Root password: ' ROOT_PASS
-    echo
-    read -r -s -p '  Confirm root password: ' ROOT_PASS2
-    echo
+    read_secret '  Root password: ' ROOT_PASS
+    read_secret '  Confirm root password: ' ROOT_PASS2
 
     [[ -n "$ROOT_PASS" && "$ROOT_PASS" == "$ROOT_PASS2" ]] && break
-    echo '  [WARN] Root passwords did not match.'
+    warn 'Root passwords did not match or were empty. Try again.'
 done
 
 while true; do
-    read -r -s -p "  Password for $USERNAME: " USER_PASS
-    echo
-    read -r -s -p "  Confirm password for $USERNAME: " USER_PASS2
-    echo
+    read_secret "  Password for $USERNAME: " USER_PASS
+    read_secret "  Confirm password for $USERNAME: " USER_PASS2
 
     [[ -n "$USER_PASS" && "$USER_PASS" == "$USER_PASS2" ]] && break
-    echo '  [WARN] User passwords did not match.'
+    warn 'User passwords did not match or were empty. Try again.'
 done
 
-printf 'root:%s\n' "$ROOT_PASS" |
-    arch-chroot "$TARGET" chpasswd
-
-printf '%s:%s\n' "$USERNAME" "$USER_PASS" |
-    arch-chroot "$TARGET" chpasswd
+printf 'root:%s\n' "$ROOT_PASS" | arch-chroot "$TARGET" chpasswd
+printf '%s:%s\n' "$USERNAME" "$USER_PASS" | arch-chroot "$TARGET" chpasswd
 
 cleanup_secrets
 
 # Post-install verification
 info 'Verifying installation'
-VERIFY_FAILED=0
 
 if arch-chroot "$TARGET" findmnt --verify >/dev/null 2>&1; then
     ok 'fstab verification passed'
@@ -377,7 +521,6 @@ for file in \
     "$TARGET/boot/vmlinuz-linux-zen" \
     "$TARGET/boot/initramfs-linux-zen.img" \
     "$TARGET/boot/intel-ucode.img"; do
-
     if [[ -f "$file" ]]; then
         ok "Found: ${file#"$TARGET"}"
     else
@@ -393,18 +536,55 @@ else
     VERIFY_FAILED=1
 fi
 
-if arch-chroot "$TARGET" grep -q '^GRUB_DISABLE_BOOTNEXT=true$' /etc/default/grub; then
+if arch-chroot "$TARGET" id -nG "$USERNAME" | tr ' ' '\n' | grep -x wheel >/dev/null; then
+    ok "User '$USERNAME' belongs to wheel"
+else
+    warn "User '$USERNAME' is not a member of wheel"
+    VERIFY_FAILED=1
+fi
+
+if [[ -L "$TARGET/etc/resolv.conf" ]] &&
+    [[ "$(readlink "$TARGET/etc/resolv.conf")" == '../run/systemd/resolve/stub-resolv.conf' ]]; then
+    ok 'systemd-resolved stub resolver is configured'
+else
+    warn '/etc/resolv.conf is not linked to systemd-resolved'
+    VERIFY_FAILED=1
+fi
+
+if grep -q '^GRUB_DISABLE_BOOTNEXT=true$' "$TARGET/etc/default/grub"; then
     ok 'GRUB BootNext menu entries disabled'
 else
     warn 'GRUB_DISABLE_BOOTNEXT=true is missing'
     VERIFY_FAILED=1
 fi
 
-if arch-chroot "$TARGET" grep -q 'EFI BootNext' /boot/grub/grub.cfg; then
+if grep -q 'rootflags=subvol=@' "$TARGET/boot/grub/grub.cfg"; then
+    ok 'GRUB passes rootflags=subvol=@'
+else
+    warn 'GRUB is missing rootflags=subvol=@'
+    VERIFY_FAILED=1
+fi
+
+if grep -q 'EFI BootNext' "$TARGET/boot/grub/grub.cfg"; then
     warn 'EFI BootNext entries were found in grub.cfg'
     VERIFY_FAILED=1
 else
     ok 'No EFI BootNext entries in grub.cfg'
+fi
+
+if awk '$2 == "/" && $3 == "btrfs" && $4 ~ /subvol=\/?@([,]|$)/ { found = 1 } END { exit(found ? 0 : 1) }' "$TARGET/etc/fstab"; then
+    ok 'Btrfs root subvolume is recorded in fstab'
+else
+    warn 'Btrfs root subvolume was not found in fstab'
+    VERIFY_FAILED=1
+fi
+
+if [[ -f "$TARGET/etc/NetworkManager/conf.d/wifi_backend.conf" &&
+    -f "$TARGET/etc/NetworkManager/conf.d/dns.conf" ]]; then
+    ok 'NetworkManager iwd and systemd-resolved configuration found'
+else
+    warn 'NetworkManager configuration files are missing'
+    VERIFY_FAILED=1
 fi
 
 echo
@@ -415,11 +595,14 @@ if ((VERIFY_FAILED == 0)); then
     echo 'Installation complete.'
     echo 'Review /mnt/etc/fstab before rebooting if desired.'
     echo 'The selected EFI and root partitions were formatted.'
+    echo 'Linux Zen is the installed kernel.'
+    echo 'Graphics/gaming and Sway/workstation packages remain separate.'
 
     if umount -R "$TARGET"; then
         ok 'Target filesystems unmounted.'
     else
-        warn "Could not completely unmount $TARGET."
+        warn "Could not completely unmount $TARGET. Inspect mountpoints before rebooting."
+        exit 1
     fi
 else
     warn 'One or more installation checks failed.'
